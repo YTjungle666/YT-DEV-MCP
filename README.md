@@ -35,7 +35,16 @@
 
 ## 配套提示词插件（可选）
 
-`hermes-plugin/yt-dev-nudge/` 是一个 Hermes 插件：`pre_llm_call` 在首轮（以及每 N 轮）注入一段几十字的提示，让模型记得「有计划的走 dev_flow，没计划的直接给 path 用单个工具」，并给一个明确的退出条件（用不上就说明理由，不许默默跳过）。MCP 本身没有任何 hook 能力，工具也是 deferred 的，没有这段提示时模型在长任务里基本不会想起它。
+`hermes-plugin/yt-dev-nudge/` 是一个 Hermes 插件（hooks-only，无工具）。MCP 本身没有任何 hook 能力，工具也是 deferred 的，没有这段提示时模型在长任务里基本不会想起它。注入分四层，目的是「只在该想起的时候出现，用不上时完全静默」：
+
+| 层 | 触发 | hook |
+|---|---|---|
+| L0 | 首轮消息像代码活（路径、仓库、改/实现/测试/报错、工具名等） | `pre_llm_call` |
+| L1 | 会话里第一次改代码或跑构建/测试/提交（`write_file`/`patch`/`bulk_replace`/`cargo test`/`git commit`…） | `pre_tool_call` 上膛 → 下一次 `pre_llm_call` 注入 |
+| L2 | 上下文压缩后（提示词随历史被压掉的唯一真实场景，会话 id 轮换也认） | `post_compaction` 上膛 → 下一次 `pre_llm_call` 注入 |
+| L3 | 代码会话每 N 轮（`reinject_every_n`，默认 20，0 = 关闭） | `pre_llm_call` |
+
+闲聊/纯运维排查的会话一次都不注入；也不再要求模型回复「不适用」。提示词第一句是 `tool_search("yt-dev")`——工具是 deferred 的，不先加载 schema 就调不动。离线验证：`python3 hermes-plugin/yt-dev-nudge/tests/test_nudge.py`（假 `ctx` 跑 8 组断言，不花 turn）。
 
 ```sh
 cp -r "$PWD/hermes-plugin/yt-dev-nudge" ~/.hermes/plugins/
