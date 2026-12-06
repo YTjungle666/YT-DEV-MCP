@@ -125,6 +125,8 @@ pub struct Limits {
     pub global_cpu_pct: u64,
     /// pending 占位多久没回填 pid 就视为失效（秒）。
     pub pending_timeout_secs: u64,
+    /// pending 超过 TTL 但 launcher 仍活着时，最多再等多久（秒）；防止启动期被误判死。
+    pub startup_grace_secs: u64,
     /// 锁等待与重试（毫秒）。
     pub lock_timeout_ms: u64,
     pub git_lock_timeout_ms: u64,
@@ -156,6 +158,7 @@ impl Default for Limits {
             global_mem_mb: 0,
             global_cpu_pct: 0,
             pending_timeout_secs: 300,
+            startup_grace_secs: 1800,
             lock_timeout_ms: 5000,
             git_lock_timeout_ms: 30000,
             publish_lock_timeout_ms: 0,

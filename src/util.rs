@@ -29,10 +29,13 @@ pub fn new_run_id() -> String {
 /// A `/tmp` file name that two agents cannot share: pid + nanosecond.
 pub fn tmp_path(prefix: &str) -> PathBuf {
     let nanos = nanos9();
-    std::env::temp_dir().join(format!(
+    let p = std::env::temp_dir().join(format!(
         "yt-dev-{prefix}-{}-{nanos:09}.json",
         std::process::id()
-    ))
+    ));
+    // Clear any residue at this name so a reader never parses a stale report.
+    let _ = std::fs::remove_file(&p);
+    p
 }
 
 static SEQ: AtomicU32 = AtomicU32::new(0);

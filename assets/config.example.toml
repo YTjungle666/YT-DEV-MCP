@@ -36,6 +36,7 @@ per_agent_max = 0          # 单个 agent 上限；0 = 关
 global_mem_mb = 0          # 全部 worker mem_mb 之和上限；0 = 关
 global_cpu_pct = 0         # 全部 worker cpu_pct 之和上限；0 = 关
 pending_timeout_secs = 300 # pending 占位多久没回填 pid 视为失效
+startup_grace_secs = 1800  # pending 超 TTL 但 launcher 仍活时最多再等多久（秒）
 lock_timeout_ms = 5000     # L1 全局 state 锁等待
 git_lock_timeout_ms = 30000 # L2 per-repo git 锁等待
 publish_lock_timeout_ms = 0 # publish.lock 等待；0 = 拿不到立即拒

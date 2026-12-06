@@ -38,7 +38,7 @@ fn remove_run_files(id: &str, m: &Value, removed: &mut Vec<String>) -> u64 {
     for name in [format!("{id}.log"), format!("{id}.json")] {
         let p = dir.join(name);
         let b = std::fs::metadata(&p).map(|x| x.len()).unwrap_or(0);
-        // rename into .trash first, then delete the trashed copy outside any lock.
+        // rename into .trash first, then delete the trashed copy (fast unlink).
         if let Some(t) = crate::atomic::trash_move(&p) {
             if std::fs::remove_file(&t).is_ok() {
                 freed += b;
@@ -60,34 +60,42 @@ pub fn prune_store(cap_mb: u64, keep_runs: usize) -> (u64, u64, Vec<String>) {
     let mut removed = Vec::new();
     let pending = cfg().limits.pending_timeout_secs;
     let now = epoch();
-    let runs = all_runs();
-    let mut kept: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (id, m) in &runs {
-        let repo = m["repo"].as_str().unwrap_or("").to_string();
-        let n = kept.entry(repo).or_insert(0);
-        *n += 1;
-        if crate::runs::is_live(m, now, pending) {
-            continue;
-        }
-        if *n > keep_runs {
-            total = total.saturating_sub(remove_run_files(id, m, &mut removed));
-        }
-    }
-    if total > cap {
-        let mut oldest = runs.clone();
-        oldest.reverse();
-        for (id, m) in &oldest {
-            if total <= cap {
-                break;
-            }
+    // Removing run files must be atomic against concurrent reservations: a new
+    // pending can appear between an is_live check and the unlink. Hold L1 for
+    // the whole decide-and-remove step; if the lock is busy, skip pruning.
+    {
+        let Ok(_l1) = crate::lock::l1() else {
+            return (before, total, removed);
+        };
+        let runs = all_runs();
+        let mut kept: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (id, m) in &runs {
+            let repo = m["repo"].as_str().unwrap_or("").to_string();
+            let n = kept.entry(repo).or_insert(0);
+            *n += 1;
             if crate::runs::is_live(m, now, pending) {
                 continue;
             }
-            total = total.saturating_sub(remove_run_files(id, m, &mut removed));
+            if *n > keep_runs {
+                total = total.saturating_sub(remove_run_files(id, m, &mut removed));
+            }
+        }
+        if total > cap {
+            let mut oldest = runs.clone();
+            oldest.reverse();
+            for (id, m) in &oldest {
+                if total <= cap {
+                    break;
+                }
+                if crate::runs::is_live(m, now, pending) {
+                    continue;
+                }
+                total = total.saturating_sub(remove_run_files(id, m, &mut removed));
+            }
         }
     }
     if total > cap {
-        total = prune_worktrees(total, cap, &runs, now, pending, &mut removed);
+        total = prune_worktrees(total, cap, now, pending, &mut removed);
     }
     (before, total, removed)
 }
@@ -95,7 +103,6 @@ pub fn prune_store(cap_mb: u64, keep_runs: usize) -> (u64, u64, Vec<String>) {
 fn prune_worktrees(
     mut total: u64,
     cap: u64,
-    runs: &[(String, Value)],
     now: i64,
     pending: u64,
     removed: &mut Vec<String>,
@@ -110,9 +117,10 @@ fn prune_worktrees(
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
-    let mut touched: Vec<PathBuf> = Vec::new();
+    let runs = all_runs();
     let by_id: std::collections::HashMap<&str, &Value> =
         runs.iter().map(|(id, m)| (id.as_str(), m)).collect();
+    let mut touched: Vec<PathBuf> = Vec::new();
     for d in dirs {
         if total <= cap {
             break;
@@ -123,15 +131,28 @@ fn prune_worktrees(
             .to_string_lossy()
             .into_owned();
         let Some(m) = by_id.get(id.as_str()).copied() else {
-            continue; // 目录名不是已知 run id：不归本工具删
+            continue; // dir name is not a known run id: not ours to delete
         };
         if crate::runs::is_live(m, now, pending) {
             continue;
         }
         let repo = PathBuf::from(m["repo"].as_str().unwrap_or(""));
-        let b = dir_bytes(&d);
+        let b = dir_bytes(&d); // du outside locks
+        let dir = m["dir"].as_str().map(PathBuf::from).unwrap_or_default();
+        // Deleting a worktree needs L2 and a fresh liveness re-check; if L2 is
+        // busy, skip rather than risk deleting a live worker's tree.
         let trashed = {
-            let _l2 = crate::lock::l2(&repo).ok();
+            let Ok(_l2) = crate::lock::l2(&repo) else {
+                continue;
+            };
+            // Re-read the run meta under L2 instead of trusting a stale snapshot.
+            let fresh = std::fs::read_to_string(dir.join(format!("{id}.json")))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let cur = fresh.as_ref().unwrap_or(m);
+            if crate::runs::is_live(cur, epoch(), pending) {
+                continue;
+            }
             crate::atomic::trash_move(&d)
         };
         if let Some(t) = trashed {

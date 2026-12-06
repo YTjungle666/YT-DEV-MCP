@@ -114,6 +114,8 @@ fn reserve_pending(inp: ReserveIn<'_>) -> Result<(String, Value), String> {
             "label": Value::Null, "cwd": Value::Null, "branch": Value::Null,
             "base_commit": Value::Null, "pid": 0, "pid_start_ticks": Value::Null,
             "agent": inp.agent, "state": crate::runs::PENDING, "started": now,
+            "launcher_pid": std::process::id(),
+            "launcher_start_ticks": crate::runs::pid_start_ticks(i64::from(std::process::id())),
             "mem_mb": inp.mem_mb, "cpu_pct": inp.cpu_pct, "log": Value::Null,
             "dir": inp.dir.display().to_string()
         });
@@ -502,7 +504,10 @@ fn kill(a: &Value) -> Result<String, String> {
         return Err(format!("run {id}: {e}"));
     }
     // Kill the whole scope/process group: codex spawns children (node, rustc).
-    let _ = run("kill", &["-TERM", "--", &format!("-{pid}")], None);
+    let term = run("kill", &["-TERM", "--", &format!("-{pid}")], None);
+    if !term.status.success() && pid_alive(pid) {
+        return Err(format!("run {id}: 发送 SIGTERM 失败"));
+    }
     let grace = cfg().limits.kill_grace_secs;
     for _ in 0..grace * 2 {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -510,7 +515,13 @@ fn kill(a: &Value) -> Result<String, String> {
             return Ok(format!("run {id}: terminated (SIGTERM to process group)"));
         }
     }
-    let _ = run("kill", &["-KILL", "--", &format!("-{pid}")], None);
+    // Re-check the start tick right before SIGKILL: the original process may
+    // have exited and its pid be reused; signalling a reused pgroup is a hazard.
+    kill_start_ok(&m, pid).map_err(|e| format!("run {id}: KILL 前复验失败: {e}"))?;
+    let k = run("kill", &["-KILL", "--", &format!("-{pid}")], None);
+    if !k.status.success() && pid_alive(pid) {
+        return Err(format!("run {id}: 发送 SIGKILL 失败"));
+    }
     Ok(format!("run {id}: SIGKILL after {grace}s"))
 }
 

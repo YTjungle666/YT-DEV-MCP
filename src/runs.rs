@@ -42,7 +42,22 @@ pub fn is_live(m: &Value, now: i64, pending_timeout_secs: u64) -> bool {
     match state {
         PENDING => {
             let started = m["started"].as_i64().unwrap_or(now);
-            now - started <= pending_timeout_secs as i64
+            let age = now - started;
+            if age <= pending_timeout_secs as i64 {
+                return true;
+            }
+            // Worktree checkout / build / systemd-run can outlast the TTL. Keep
+            // the slot while the launcher process is alive (bounded by grace).
+            if age <= crate::config::cfg().limits.startup_grace_secs as i64 {
+                let lp = m["launcher_pid"].as_i64().unwrap_or(0);
+                if lp > 0
+                    && crate::util::pid_alive(lp)
+                    && start_ticks_match(m["launcher_start_ticks"].as_u64(), lp)
+                {
+                    return true;
+                }
+            }
+            false
         }
         RUNNING => {
             let pid = m["pid"].as_i64().unwrap_or(0);
@@ -208,6 +223,22 @@ mod tests {
         let m =
             json!({"state": "running", "pid": pid, "pid_start_ticks": actual + 1, "started": 0});
         assert!(!is_live(&m, 1, 300), "starttime 不符不能算活");
+    }
+
+    #[test]
+    fn pending_with_live_launcher_survives_ttl() {
+        let now = 10_000;
+        let me = i64::from(std::process::id());
+        let mut m = pending(now);
+        m["launcher_pid"] = json!(me);
+        m["launcher_start_ticks"] = json!(pid_start_ticks(me));
+        assert!(
+            is_live(&m, now + 301, 300),
+            "launcher 活着时 pending 不应因 TTL 被判死"
+        );
+        let mut dead = pending(now);
+        dead["launcher_pid"] = json!(999_999_999i64);
+        assert!(!is_live(&dead, now + 301, 300), "launcher 不在应判死");
     }
 
     #[test]
