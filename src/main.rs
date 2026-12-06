@@ -4,10 +4,15 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+mod atomic;
 mod config;
 mod flow;
+mod gitops;
+mod lock;
 mod plan;
+mod pruner;
 mod publish;
+mod runs;
 mod tools;
 mod util;
 mod worker;

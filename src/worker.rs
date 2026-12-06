@@ -2,21 +2,17 @@
 //! when it runs in parallel, and hard CPU/memory caps via a systemd user scope.
 
 use crate::config::cfg;
+use crate::gitops::{create_worktree, prune_git_worktrees, worktree_root};
 use crate::plan;
+use crate::pruner::{prune_store, store_bytes, MB};
 use crate::util::{
-    all_runs, cap1, cap_lines, config_limits_for, dir_bytes, epoch, git, out_str, pid_alive,
-    proc_stats, run, runs_dir_for, which,
+    all_runs, cap1, cap_lines, config_limits_for, epoch, git, out_str, pid_alive, proc_stats, run,
+    runs_dir_for, which,
 };
 use serde_json::{json, Value};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-const MB: u64 = 1024 * 1024;
-
-fn worktree_root() -> PathBuf {
-    cfg().paths.state_dir.join(&cfg().worker.worktree_subdir)
-}
 
 pub fn run_action(a: &Value) -> Result<String, String> {
     match a["action"].as_str().unwrap_or("") {
@@ -30,7 +26,6 @@ pub fn run_action(a: &Value) -> Result<String, String> {
 }
 
 struct Spawn {
-    id: String,
     pid: u32,
     cwd: PathBuf,
     branch: String,
@@ -66,23 +61,161 @@ fn start_batch(a: &Value) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn start_one(a: &Value, label: Option<&str>) -> Result<String, String> {
-    let task = a["task"].as_str().ok_or("start needs task")?;
-    let repo = crate::tools::repo_path(a)?;
-    let c = crate::config::cfg_for(&repo);
-    let name = crate::tools::label_of(a, &repo);
-    // 有 PLAN.md 声明了这个仓库就顺带切片；没有也不报错。
-    let project = plan::project_for_repo(&repo);
-    let scopes: Vec<String> = a["scope"]
+fn scopes_of(a: &Value) -> Vec<String> {
+    a["scope"]
         .as_array()
         .map(|v| {
             v.iter()
                 .filter_map(|s| s.as_str().map(String::from))
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+struct ReserveIn<'a> {
+    c: &'a crate::config::Config,
+    repo: &'a Path,
+    dir: &'a Path,
+    name: &'a str,
+    project: Option<String>,
+    task: &'a str,
+    scopes: &'a [String],
+    mem_mb: u64,
+    cpu_pct: u32,
+    agent: &'a str,
+}
+
+/// Reserve a pending slot inside L1: dedup + admission + `create_new` meta.
+fn reserve_pending(inp: ReserveIn<'_>) -> Result<(String, Value), String> {
+    let _l1 = crate::lock::l1()?;
+    let runs = all_runs();
+    let now = epoch();
+    let key = inp.project.clone().unwrap_or_else(|| inp.name.to_string());
+    if let Some(dup) = crate::runs::find_dup(&runs, &key, inp.task, &inp.c.limits, now) {
+        return Err(format!(
+            "相同 project+task 已有存活 run {dup}，拒绝重复启动"
+        ));
+    }
+    crate::runs::admit(
+        &runs,
+        &crate::runs::Admission {
+            agent: inp.agent.to_string(),
+            mem_mb: inp.mem_mb,
+            cpu_pct: inp.cpu_pct,
+        },
+        &inp.c.limits,
+        now,
+    )?;
+    for _ in 0..64 {
+        let id = crate::util::new_run_id();
+        let meta = json!({
+            "id": id, "repo": inp.repo.display().to_string(), "name": inp.name,
+            "project": inp.project, "task": inp.task, "scope": inp.scopes,
+            "label": Value::Null, "cwd": Value::Null, "branch": Value::Null,
+            "base_commit": Value::Null, "pid": 0, "pid_start_ticks": Value::Null,
+            "agent": inp.agent, "state": crate::runs::PENDING, "started": now,
+            "mem_mb": inp.mem_mb, "cpu_pct": inp.cpu_pct, "log": Value::Null,
+            "dir": inp.dir.display().to_string()
+        });
+        match crate::runs::reserve(inp.dir, &id, &meta) {
+            Ok(true) => return Ok((id, meta)),
+            Ok(false) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("run id 占位连续冲突，放弃".into())
+}
+
+struct LaunchIn<'a> {
+    c: &'a crate::config::Config,
+    repo: &'a Path,
+    dir: &'a Path,
+    name: &'a str,
+    task: &'a str,
+    scopes: &'a [String],
+    project: &'a Option<String>,
+    mem_mb: u64,
+    cpu_pct: u32,
+    want_wt: bool,
+    id: &'a str,
+    meta: &'a mut Value,
+}
+
+fn launch(inp: LaunchIn<'_>) -> Result<Spawn, String> {
+    let (cwd, branch) = if inp.want_wt && inp.repo.join(".git").exists() {
+        create_worktree(inp.repo, inp.id, inp.c)?
+    } else {
+        (inp.repo.to_path_buf(), String::new())
+    };
+    let slice = match inp.project.as_deref() {
+        Some(p) => plan::slice(p, inp.scopes)
+            .unwrap_or_else(|_| "（计划里没找到对应段落：按任务描述执行，范围自限）".to_string()),
+        None => "（没有 PLAN.md：按任务描述执行，范围自限）".to_string(),
+    };
+    let plan_path = inp
+        .project
+        .as_deref()
+        .and_then(plan::plan_path)
+        .map(|p| p.display().to_string())
         .unwrap_or_default();
-    // Everything this tool writes (run logs, run meta, worktrees) lives under a
-    // user-settable cap; prune before growing, never rely on free disk.
+    let prompt = build_prompt(PromptIn {
+        c: inp.c,
+        plan_path: &plan_path,
+        project: inp.name,
+        task: inp.task,
+        scopes: inp.scopes,
+        slice: &slice,
+        mem_mb: inp.mem_mb,
+        cpu_pct: inp.cpu_pct,
+    });
+    let log_path = inp.dir.join(format!("{}.log", inp.id));
+    let mut log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+    let base = git(&cwd, &["rev-parse", "HEAD"]);
+    let mut cmd = capped_command(inp.c, inp.mem_mb, inp.cpu_pct, &mut log)?;
+    cmd.args(&inp.c.worker.args)
+        .arg(&prompt)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
+        .stderr(Stdio::from(log));
+    unsafe {
+        cmd.pre_exec(|| {
+            setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| format!("spawn codex: {e}"))?;
+    let pid = child.id();
+    let ticks = crate::runs::pid_start_ticks(i64::from(pid));
+    let m = inp.meta;
+    m["cwd"] = json!(cwd.display().to_string());
+    m["branch"] = if branch.is_empty() {
+        Value::Null
+    } else {
+        json!(branch)
+    };
+    m["base_commit"] = json!(base);
+    m["pid"] = json!(pid);
+    m["pid_start_ticks"] = json!(ticks);
+    m["state"] = json!(crate::runs::RUNNING);
+    m["log"] = json!(log_path.display().to_string());
+    m["started"] = json!(epoch());
+    write_meta_locked(inp.dir, inp.id, m)?;
+    Ok(Spawn { pid, cwd, branch })
+}
+
+fn write_meta_locked(dir: &Path, id: &str, m: &Value) -> Result<(), String> {
+    let _l1 = crate::lock::l1()?;
+    crate::runs::write_meta(dir, id, m)
+}
+
+fn start_one(a: &Value, label: Option<&str>) -> Result<String, String> {
+    let task = a["task"].as_str().ok_or("start needs task")?;
+    let repo = crate::tools::repo_path(a)?;
+    let c = crate::config::cfg_for(&repo);
+    let name = crate::tools::label_of(a, &repo);
+    let project = plan::project_for_repo(&repo);
+    let scopes = scopes_of(a);
     let (max_store_mb, keep_runs) = config_limits_for(&c);
     let max_store_mb = a["max_store_mb"].as_u64().unwrap_or(max_store_mb);
     let (before, after, pruned) = prune_store(max_store_mb, keep_runs);
@@ -95,111 +228,53 @@ fn start_one(a: &Value, label: Option<&str>) -> Result<String, String> {
             worktree_root().display()
         ));
     }
-    let _ = git(&repo, &["worktree", "prune"]);
+    prune_git_worktrees(&repo, &c);
     let mem_mb = a["mem_mb"].as_u64().unwrap_or(c.limits.mem_mb);
     let cpu_pct = a["cpu_pct"].as_u64().unwrap_or(c.limits.cpu_pct as u64) as u32;
-
     let want_wt = a["worktree"].as_bool().unwrap_or(false) || a["action"] == json!("start_batch");
-
-    let id = crate::util::stamp();
     let dir = runs_dir_for(&repo);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-
-    // Parallel workers must not share a working tree.
-    let (cwd, branch) = if want_wt && repo.join(".git").exists() {
-        let wt = worktree_root().join(&id);
-        let br = format!("{}{id}", c.worker.branch_prefix);
-
-        if let Some(p) = wt.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        let out = run(
-            "git",
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &br,
-                wt.to_str().unwrap_or(""),
-                "HEAD",
-            ],
-            Some(&repo),
-        );
-        if !out.status.success() {
-            return Err(format!(
-                "git worktree add: {}",
-                cap_lines(&out_str(&out), 5)
-            ));
-        }
-        (wt, br)
-    } else {
-        (repo.clone(), String::new())
-    };
-
-    let slice = match project.as_deref() {
-        Some(p) => plan::slice(p, &scopes)
-            .unwrap_or_else(|_| "（计划里没找到对应段落：按任务描述执行，范围自限）".to_string()),
-        None => "（没有 PLAN.md：按任务描述执行，范围自限）".to_string(),
-    };
-    let plan_path = project
-        .as_deref()
-        .and_then(plan::plan_path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let prompt = build_prompt(PromptIn {
+    let agent = crate::runs::agent_env();
+    let (id, mut meta) = reserve_pending(ReserveIn {
         c: &c,
-        plan_path: &plan_path,
-        project: &name,
+        repo: &repo,
+        dir: &dir,
+        name: &name,
+        project: project.clone(),
         task,
         scopes: &scopes,
-        slice: &slice,
         mem_mb,
         cpu_pct,
-    });
-
-    let log_path = dir.join(format!("{id}.log"));
-    let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-    let base = git(&cwd, &["rev-parse", "HEAD"]);
-
-    let mut cmd = capped_command(&c, mem_mb, cpu_pct)?;
-    cmd.args(&c.worker.args)
-        .arg(&prompt)
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
-        .stderr(Stdio::from(log));
-
-    unsafe {
-        cmd.pre_exec(|| {
-            setsid();
-            Ok(())
-        });
+        agent: &agent,
+    })?;
+    if let Some(l) = label {
+        meta["label"] = json!(l);
     }
-    let child = cmd.spawn().map_err(|e| format!("spawn codex: {e}"))?;
-    let s = Spawn {
-        id: id.clone(),
-        pid: child.id(),
-        cwd: cwd.clone(),
-        branch: branch.clone(),
+    let s = match launch(LaunchIn {
+        c: &c,
+        repo: &repo,
+        dir: &dir,
+        name: &name,
+        task,
+        scopes: &scopes,
+        project: &project,
+        mem_mb,
+        cpu_pct,
+        want_wt,
+        id: &id,
+        meta: &mut meta,
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            meta["state"] = json!(crate::runs::FAILED);
+            let _ = write_meta_locked(&dir, &id, &meta);
+            return Err(e);
+        }
     };
-
-    let meta = json!({
-        "id": s.id, "repo": repo.display().to_string(), "name": name, "project": project,
-        "label": label, "task": task, "scope": scopes,
-        "cwd": s.cwd.display().to_string(), "branch": if s.branch.is_empty() { Value::Null } else { json!(s.branch) },
-        "base_commit": base, "pid": s.pid, "started": epoch(),
-        "mem_mb": mem_mb, "cpu_pct": cpu_pct, "log": log_path.display().to_string(),
-        "dir": dir.display().to_string()
-    });
-    std::fs::write(
-        dir.join(format!("{id}.json")),
-        serde_json::to_string_pretty(&meta).unwrap(),
-    )
-    .map_err(|e| e.to_string())?;
-    // 计划项目的人在 ~/Plan/<项目>/runs 里也能翻到（软链，内容只有一份）。
     if let Some(p) = &project {
         mirror_runs_link(p, &dir);
     }
+    let log_path = PathBuf::from(meta["log"].as_str().unwrap_or(""));
     Ok(format!(
         "started {id} pid {} mem {mem_mb}MB cpu {cpu_pct}%{}\n  cwd {}\n  log {}\n  store {}MB → {}MB / cap {}MB{}",
         s.pid,
@@ -231,20 +306,30 @@ fn mirror_runs_link(project: &str, dir: &Path) {
 }
 
 /// systemd-run --user --scope gives hard MemoryMax/CPUQuota without a root helper.
-fn capped_command(c: &crate::config::Config, mem_mb: u64, cpu_pct: u32) -> Result<Command, String> {
+/// The worker also joins `worker.slice` so the whole tree shares one cap.
+fn capped_command(
+    c: &crate::config::Config,
+    mem_mb: u64,
+    cpu_pct: u32,
+    log: &mut std::fs::File,
+) -> Result<Command, String> {
+    use std::io::Write;
     let w = &c.worker;
     let bin = which(&w.bin).ok_or_else(|| format!("{} not on PATH", w.bin))?;
     let nice = w.nice.to_string();
-    let sd = which("systemd-run");
-    if let Some(sd) = sd {
+    if let Some(sd) = which("systemd-run") {
         let probe = run(
             sd.to_str().unwrap_or("systemd-run"),
             &["--user", "--scope", "--quiet", "true"],
             None,
         );
         if probe.status.success() {
-            let mut c = Command::new(sd);
-            c.args([
+            let slice = ensure_slice(w);
+            if let Err(e) = &slice {
+                let _ = writeln!(log, "yt-dev: slice 降级：{e}");
+            }
+            let mut cmd = Command::new(sd);
+            cmd.args([
                 "--user",
                 "--scope",
                 "--quiet",
@@ -252,116 +337,48 @@ fn capped_command(c: &crate::config::Config, mem_mb: u64, cpu_pct: u32) -> Resul
                 &format!("MemoryMax={mem_mb}M"),
                 "-p",
                 &format!("CPUQuota={cpu_pct}%"),
-                "--",
-                "nice",
-                "-n",
-                &nice,
-            ])
-            .arg(bin);
-            return Ok(c);
+            ]);
+            if slice.is_ok() {
+                cmd.arg(format!("--slice={}", w.slice));
+            }
+            cmd.args(["--", "nice", "-n", &nice]).arg(bin);
+            return Ok(cmd);
         }
     }
     // No user scope available: still de-prioritise, and say so in the run log.
-    let mut c = Command::new("nice");
-    c.arg("-n").arg(&nice).arg(bin);
-    Ok(c)
+    let _ = writeln!(log, "yt-dev: systemd-run 不可用，仅 nice");
+    let mut cmd = Command::new("nice");
+    cmd.arg("-n").arg(&nice).arg(bin);
+    Ok(cmd)
 }
 
-/// Everything this tool owns on disk: the XDG state tree plus worktrees.
-fn store_roots() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if crate::util::state_root().is_dir() {
-        v.push(crate::util::state_root());
+/// Ensure the user slice unit exists; write it once, then daemon-reload.
+fn ensure_slice(w: &crate::config::Worker) -> Result<(), String> {
+    let cat = run("systemctl", &["--user", "cat", &w.slice], None);
+    if cat.status.success() {
+        return Ok(());
     }
-    let wt = worktree_root();
-    if wt.is_dir() {
-        v.push(wt);
+    let dir = &w.slice_dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let unit = dir.join(&w.slice);
+    let body =
+        "[Unit]\nDescription=yt-dev worker slice\n\n[Slice]\nMemoryMax=infinity\nCPUQuota=100%\n";
+    if !unit.is_file() {
+        crate::atomic::write_str(&unit, body)
+            .map_err(|e| format!("write {}: {e}", unit.display()))?;
     }
-    v
-}
-
-fn store_bytes() -> u64 {
-    store_roots().iter().map(|p| dir_bytes(p)).sum()
-}
-
-fn remove_run_files(id: &str, m: &Value, removed: &mut Vec<String>) -> u64 {
-    let dir = m["dir"]
-        .as_str()
-        .map(PathBuf::from)
-        .or_else(|| {
-            m["repo"]
-                .as_str()
-                .map(|r| crate::util::runs_dir_for(Path::new(r)))
-        })
-        .unwrap_or_default();
-    let mut freed = 0;
-    for name in [format!("{id}.log"), format!("{id}.json")] {
-        let p = dir.join(name);
-        let b = std::fs::metadata(&p).map(|x| x.len()).unwrap_or(0);
-        if std::fs::remove_file(&p).is_ok() {
-            freed += b;
-        }
+    let reload = run("systemctl", &["--user", "daemon-reload"], None);
+    if !reload.status.success() {
+        return Err(format!(
+            "daemon-reload: {}",
+            cap_lines(&out_str(&reload), 3)
+        ));
     }
-    if freed > 0 {
-        removed.push(format!("run:{id}"));
+    let verify = run("systemctl", &["--user", "cat", &w.slice], None);
+    if !verify.status.success() {
+        return Err(format!("slice {} 仍不可用", w.slice));
     }
-    freed
-}
-
-/// Keep the newest `keep_runs` runs, then drop oldest finished runs and stale
-/// worktrees until the total footprint fits `cap_mb`. Live runs are never cut.
-fn prune_store(cap_mb: u64, keep_runs: usize) -> (u64, u64, Vec<String>) {
-    let cap = cap_mb * MB;
-    let mut total = store_bytes();
-    let before = total;
-    let mut removed = Vec::new();
-
-    let mut kept = 0usize;
-    for (id, m) in all_runs() {
-        kept += 1;
-        if pid_alive(m["pid"].as_i64().unwrap_or(0)) {
-            continue;
-        }
-        if kept > keep_runs {
-            total = total.saturating_sub(remove_run_files(&id, &m, &mut removed));
-        }
-    }
-
-    if total > cap {
-        let mut oldest = all_runs();
-        oldest.reverse();
-        for (id, m) in oldest {
-            if total <= cap {
-                break;
-            }
-            if pid_alive(m["pid"].as_i64().unwrap_or(0)) {
-                continue;
-            }
-            total = total.saturating_sub(remove_run_files(&id, &m, &mut removed));
-        }
-    }
-
-    if total > cap {
-        let wtdir = worktree_root();
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&wtdir)
-            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-            .unwrap_or_default();
-        dirs.sort();
-        for d in dirs {
-            if total <= cap {
-                break;
-            }
-            let b = dir_bytes(&d);
-            if std::fs::remove_dir_all(&d).is_ok() {
-                total = total.saturating_sub(b);
-                removed.push(format!(
-                    "wt:{}",
-                    d.file_name().unwrap_or_default().to_string_lossy()
-                ));
-            }
-        }
-    }
-    (before, total, removed)
+    Ok(())
 }
 
 fn status(a: &Value) -> Result<String, String> {
@@ -376,8 +393,15 @@ fn status(a: &Value) -> Result<String, String> {
         return Err(format!("no run {want}"));
     };
     let pid = m["pid"].as_i64().unwrap_or(0);
-    let alive = pid_alive(pid);
-    let (cpu, rss) = if alive { proc_stats(pid) } else { (0.0, 0) };
+    let state = m["state"].as_str().unwrap_or("running");
+    let live = crate::runs::is_live(&m, epoch(), cfg().limits.pending_timeout_secs);
+    let proc_alive = pid_alive(pid);
+    let label = if live { state } else { "finished" };
+    let (cpu, rss) = if proc_alive {
+        proc_stats(pid)
+    } else {
+        (0.0, 0)
+    };
     let log = PathBuf::from(m["log"].as_str().unwrap_or(""));
     let idle = std::fs::metadata(&log)
         .ok()
@@ -395,8 +419,9 @@ fn status(a: &Value) -> Result<String, String> {
             cap_lines(&dirty, cfg().limits.log_tail_lines)
         ));
     }
-    let children = if alive { git_children(pid) } else { 0 };
-    let stalled = alive && idle.unwrap_or(0) > cfg().limits.stall_secs && children == 0;
+    let children = if proc_alive { git_children(pid) } else { 0 };
+    let stalled =
+        live && state == "running" && idle.unwrap_or(0) > cfg().limits.stall_secs && children == 0;
     let disk = out_str(&run("du", &["-sh", cwd.to_str().unwrap_or(".")], None));
     let (cap_mb, _) = config_limits_for(cfg());
     let tail = std::fs::read_to_string(&log)
@@ -404,9 +429,9 @@ fn status(a: &Value) -> Result<String, String> {
         .unwrap_or_default();
 
     Ok(format!(
-        "run {id} | {} | pid {pid} alive={alive} | {}s | cpu {cpu:.1}% rss {rss}MB | log idle {}s | children {children}{}\n\
+        "run {id} | {} | pid {pid} alive={live} | {}s | cpu {cpu:.1}% rss {rss}MB | log idle {}s | children {children}{}\n\
          disk {} | mem_cap {}MB | cpu_cap {}%{}\nstore {}MB / cap {}MB\n\n== diffstat\n{}\n\n== log tail\n{}",
-        if alive { "running" } else { "finished" },
+        label,
         epoch() - m["started"].as_i64().unwrap_or(0),
         idle.unwrap_or(-1),
         if stalled { " | STALLED" } else { "" },
@@ -428,9 +453,14 @@ fn list() -> Result<String, String> {
     }
     let mut s = String::new();
     for (id, m) in all.iter().take(cfg().limits.max_items) {
-        let alive = pid_alive(m["pid"].as_i64().unwrap_or(0));
+        let live = crate::runs::is_live(m, epoch(), cfg().limits.pending_timeout_secs);
+        let state = if live {
+            m["state"].as_str().unwrap_or("running")
+        } else {
+            "finished"
+        };
         s.push_str(&format!(
-            "{id} | {} | {} | pid {} alive={alive} | {}\n",
+            "{id} | {} | {} | pid {} {state} alive={live} | {}\n",
             m["project"].as_str().unwrap_or("-"),
             m["label"]
                 .as_str()
@@ -454,8 +484,16 @@ fn kill(a: &Value) -> Result<String, String> {
         return Err(format!("no run {id}"));
     };
     let pid = m["pid"].as_i64().unwrap_or(0);
+    let state = m["state"].as_str().unwrap_or("running");
+    if state == crate::runs::PENDING || pid <= 0 {
+        return Ok(format!("run {id}: pending（尚未起进程，无需 kill）"));
+    }
     if !pid_alive(pid) {
         return Ok(format!("run {id}: pid {pid} already gone"));
+    }
+    // Never signal a recycled pid: the start tick must match the recorded one.
+    if let Err(e) = kill_start_ok(&m, pid) {
+        return Err(format!("run {id}: {e}"));
     }
     // Kill the whole scope/process group: codex spawns children (node, rustc).
     let _ = run("kill", &["-TERM", "--", &format!("-{pid}")], None);
@@ -468,6 +506,15 @@ fn kill(a: &Value) -> Result<String, String> {
     }
     let _ = run("kill", &["-KILL", "--", &format!("-{pid}")], None);
     Ok(format!("run {id}: SIGKILL after {grace}s"))
+}
+
+fn kill_start_ok(m: &Value, pid: i64) -> Result<(), String> {
+    if let Some(s) = m["pid_start_ticks"].as_u64() {
+        if s > 0 && crate::runs::pid_start_ticks(pid) != Some(s) {
+            return Err(format!("pid {pid} 已复用（starttime 不符），拒发信号"));
+        }
+    }
+    Ok(())
 }
 
 fn git_children(pid: i64) -> usize {
@@ -554,6 +601,27 @@ pub const DEFAULT_RULES: [&str; 12] = [
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn isolate(tmp: &Path) {
+        let cfg_dir = tmp.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            format!("[paths]\nstate_dir = \"{}\"\n", tmp.join("cache").display()),
+        )
+        .unwrap();
+        std::env::set_var("XDG_STATE_HOME", tmp);
+        std::env::set_var("YT_DEV_CONFIG_DIR", &cfg_dir);
+        crate::config::reset();
+    }
+
+    fn unrestore() {
+        std::env::remove_var("XDG_STATE_HOME");
+        std::env::remove_var("YT_DEV_CONFIG_DIR");
+        crate::config::reset();
+    }
+
     #[test]
     fn rules_render_numbered_and_default_prompt_wires_them() {
         assert_eq!(
@@ -571,13 +639,13 @@ mod tests {
 
     #[test]
     fn prune_drops_oldest_runs_until_under_cap() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // runs 现在按仓库落在 XDG state 下：一个 hash 目录 = 一个仓库。
         let tmp = std::env::temp_dir().join("yt-dev-prune-test");
         let _ = std::fs::remove_dir_all(&tmp);
+        isolate(&tmp);
         let runs = tmp.join("yt-dev/0123456789abcdef").join("runs");
         std::fs::create_dir_all(&runs).unwrap();
-        std::env::set_var("XDG_STATE_HOME", &tmp);
-        crate::config::reset();
 
         for i in 0..3 {
             let id = format!("100{i}-000000");
@@ -595,7 +663,64 @@ mod tests {
         assert!(after <= MB, "after={after}");
         assert!(!removed.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
-        std::env::remove_var("XDG_STATE_HOME");
-        crate::config::reset();
+        unrestore();
+    }
+
+    #[test]
+    fn prune_never_drops_pending_run() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join("yt-dev-prune-pending-test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        isolate(&tmp);
+        let runs = tmp.join("yt-dev/0123456789abcdef").join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        for i in 0..3 {
+            let id = format!("100{i}-000000");
+            std::fs::write(
+                runs.join(format!("{id}.json")),
+                json!({"id": id, "repo": "/tmp/r", "pid": 0, "started": 1000 + i,
+                       "dir": runs.display().to_string()})
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(runs.join(format!("{id}.log")), "x".repeat(400_000)).unwrap();
+        }
+        let pending_id = "0900-000000";
+        std::fs::write(
+            runs.join(format!("{pending_id}.json")),
+            json!({"id": pending_id, "repo": "/tmp/r", "pid": 0, "state": "pending",
+                   "started": epoch(), "dir": runs.display().to_string()})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            runs.join(format!("{pending_id}.log")),
+            "x".repeat(1_600_000),
+        )
+        .unwrap();
+
+        let (_before, _after, removed) = prune_store(1, 0);
+        assert!(!removed.is_empty(), "应删掉一些已结束的 run");
+        assert!(
+            runs.join(format!("{pending_id}.json")).exists(),
+            "pending 占位被 prune 删了"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        unrestore();
+    }
+
+    #[test]
+    fn kill_refuses_recycled_pid() {
+        let pid = i64::from(std::process::id());
+        let actual = crate::runs::pid_start_ticks(pid).expect("当前进程应在 /proc");
+        assert!(
+            kill_start_ok(&json!({"pid_start_ticks": actual + 1}), pid).is_err(),
+            "pid 复用时应拒发信号"
+        );
+        assert!(kill_start_ok(&json!({"pid_start_ticks": actual}), pid).is_ok());
+        assert!(
+            kill_start_ok(&json!({}), pid).is_ok(),
+            "旧记录无 starttime 时放行"
+        );
     }
 }

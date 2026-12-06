@@ -115,6 +115,22 @@ pub struct Limits {
     pub decisions_max: usize,
     pub constraint_lines_max: usize,
     pub kill_grace_secs: u64,
+
+    /// 全局同时存活的 worker 上限（含 pending 占位）。
+    pub global_max_workers: usize,
+    /// 单个 agent（`YT_DEV_AGENT`）的上限；0 = 关。
+    pub per_agent_max: usize,
+    /// 全部存活 worker 的 mem/cpu 之和上限；0 = 关。
+    pub global_mem_mb: u64,
+    pub global_cpu_pct: u64,
+    /// pending 占位多久没回填 pid 就视为失效（秒）。
+    pub pending_timeout_secs: u64,
+    /// 锁等待与重试（毫秒）。
+    pub lock_timeout_ms: u64,
+    pub git_lock_timeout_ms: u64,
+    pub publish_lock_timeout_ms: u64,
+    pub git_lock_retries: u32,
+    pub git_retry_backoff_ms: u64,
 }
 
 impl Default for Limits {
@@ -135,6 +151,16 @@ impl Default for Limits {
             decisions_max: 20,
             constraint_lines_max: 10,
             kill_grace_secs: 10,
+            global_max_workers: 6,
+            per_agent_max: 0,
+            global_mem_mb: 0,
+            global_cpu_pct: 0,
+            pending_timeout_secs: 300,
+            lock_timeout_ms: 5000,
+            git_lock_timeout_ms: 30000,
+            publish_lock_timeout_ms: 0,
+            git_lock_retries: 3,
+            git_retry_backoff_ms: 200,
         }
     }
 }
@@ -266,6 +292,10 @@ pub struct Worker {
     pub max_file_lines: usize,
     /// `{max_fn_lines}` 的取值。
     pub max_fn_lines: usize,
+    /// systemd user slice；worker 用 `systemd-run --slice` 归到这里。
+    pub slice: String,
+    /// slice 单元文件目录；不存在时写一次并 daemon-reload。
+    pub slice_dir: PathBuf,
 }
 
 impl Default for Worker {
@@ -285,7 +315,14 @@ impl Default for Worker {
                 .collect(),
             max_file_lines: 400,
             max_fn_lines: 60,
+            slice: "yt-dev.slice".into(),
+            slice_dir: home().join(".config/systemd/user"),
         }
+    }
+}
+impl Worker {
+    fn expand(&mut self) {
+        self.slice_dir = expand(&self.slice_dir);
     }
 }
 
@@ -392,6 +429,7 @@ pub fn load() -> Config {
         Err(_) => Config::default(),
     };
     c.paths.expand();
+    c.worker.expand();
     c
 }
 
@@ -473,6 +511,7 @@ pub fn cfg_for(repo: &Path) -> Config {
                 c.limits = l;
             }
             c.paths.expand();
+            c.worker.expand();
             c
         }
         Err(e) => {

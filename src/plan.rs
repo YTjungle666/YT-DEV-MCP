@@ -320,7 +320,7 @@ pub fn update(project: &str, ops: &[Value]) -> Result<String, String> {
     if updated == original {
         return Ok("no change".into());
     }
-    std::fs::write(&p, &updated).map_err(|e| format!("write {}: {e}", p.display()))?;
+    crate::atomic::write_str(&p, &updated).map_err(|e| format!("write {}: {e}", p.display()))?;
     Ok(format!("{}\n\nwritten: {}", log.join("\n"), p.display()))
 }
 

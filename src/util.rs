@@ -1,6 +1,7 @@
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn home() -> PathBuf {
@@ -18,14 +19,32 @@ pub fn epoch() -> i64 {
         .unwrap_or(0)
 }
 
-/// Unique run id: seconds plus sub-second nanos (two workers can start in the
-/// same second and would otherwise collide on branch names).
-pub fn stamp() -> String {
-    let nanos = SystemTime::now()
+/// Unique run id: epoch-pid-9-digit nanos. Same second, same machine, and even
+/// a same-second restart cannot collide; `create_new` still guards the write.
+pub fn new_run_id() -> String {
+    let nanos = nanos9();
+    format!("{}-{}-{nanos:09}", epoch(), std::process::id())
+}
+
+/// A `/tmp` file name that two agents cannot share: pid + nanosecond.
+pub fn tmp_path(prefix: &str) -> PathBuf {
+    let nanos = nanos9();
+    std::env::temp_dir().join(format!(
+        "yt-dev-{prefix}-{}-{nanos:09}.json",
+        std::process::id()
+    ))
+}
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Sub-second nanos mixed with a process-local counter, so two calls in the
+/// same clock tick still differ.
+fn nanos9() -> u32 {
+    let base = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() % 1_000_000)
+        .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    format!("{}-{nanos:06}", epoch())
+    (base.wrapping_add(SEQ.fetch_add(1, Ordering::Relaxed))) % 1_000_000_000
 }
 
 pub fn age_secs(t: SystemTime) -> i64 {
@@ -263,4 +282,26 @@ pub fn dir_bytes(p: &Path) -> u64 {
 /// 仓库级 limits（`<repo>/.yt-dev.toml` 可覆盖）。
 pub fn config_limits_for(c: &crate::config::Config) -> (u64, usize) {
     (c.limits.max_store_mb, c.limits.keep_runs.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_id_and_tmp_names_are_unique() {
+        let a = new_run_id();
+        let b = new_run_id();
+        assert_ne!(a, b, "run id 撞了");
+        let parts: Vec<&str> = a.split('-').collect();
+        assert_eq!(parts.len(), 3, "run id 应为 epoch-pid-nanos: {a}");
+        assert_eq!(parts[2].len(), 9, "纳秒应是 9 位: {a}");
+
+        let t1 = tmp_path("review");
+        let t2 = tmp_path("review");
+        assert_ne!(t1, t2, "/tmp 名字撞了");
+        assert!(t1
+            .to_string_lossy()
+            .contains(&std::process::id().to_string()));
+    }
 }

@@ -3,7 +3,7 @@
 
 use crate::config::cfg;
 use crate::plan;
-use crate::util::{all_runs, cap_lines, epoch, git, home, out_str, redact, run, which};
+use crate::util::{all_runs, cap_lines, git, home, out_str, redact, run, which};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -209,8 +209,10 @@ fn projects() -> Result<String, String> {
     let mut rows = Vec::new();
     let mut unknown = Vec::new();
     let mut active: Vec<(String, String, String)> = Vec::new(); // (run id, project, repo)
+    let now = crate::util::epoch();
+    let pending = cfg().limits.pending_timeout_secs;
     for (id, meta) in all_runs() {
-        if crate::util::pid_alive(meta["pid"].as_i64().unwrap_or(0)) {
+        if crate::runs::is_live(&meta, now, pending) {
             active.push((
                 id,
                 meta["project"].as_str().unwrap_or("").to_string(),
@@ -333,7 +335,7 @@ pub(crate) fn review(a: &Value) -> Result<String, String> {
     let rc = &c.review;
     let tpl = std::fs::read_to_string(&c.paths.review_prompt).unwrap_or_else(|_| rc.prompt.clone());
     let prompt = tpl.replace("{base}", &base).replace("{task}", &task);
-    let out_file = std::env::temp_dir().join(format!("yt-dev-review-{}.json", epoch()));
+    let out_file = crate::util::tmp_path("review");
     let out_s = out_file.to_string_lossy().into_owned();
     let args: Vec<String> = rc.args.iter().map(|x| x.replace("{out}", &out_s)).collect();
     let mut cmd = Command::new(which(&rc.bin).ok_or_else(|| format!("{} not on PATH", rc.bin))?);
@@ -581,7 +583,7 @@ pub(crate) fn release(a: &Value) -> Result<String, String> {
     // 3. secrets
     let mut secret_lines = Vec::new();
     if let Some(bin) = which("gitleaks") {
-        let tmp = std::env::temp_dir().join(format!("yt-dev-gl-{}.json", epoch()));
+        let tmp = crate::util::tmp_path("gl");
         let gl_cfg = c.paths.gitleaks_config.clone();
         let max_mb = c.limits.gitleaks_max_mb.to_string();
         let mut args = vec![
@@ -623,7 +625,7 @@ pub(crate) fn release(a: &Value) -> Result<String, String> {
     // 4. vulnerabilities
     let mut vulns = Vec::new();
     if let Some(bin) = which("osv-scanner") {
-        let tmp = std::env::temp_dir().join(format!("yt-dev-osv-{}.json", epoch()));
+        let tmp = crate::util::tmp_path("osv");
         let tmp_s = tmp.to_string_lossy().into_owned();
         let repo_s = repo.to_string_lossy().into_owned();
         let args = [

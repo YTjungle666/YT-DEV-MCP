@@ -31,6 +31,16 @@ gitleaks_max_mb = 5        # 单文件扫描上限
 decisions_max = 20         # 切片里带几条决策
 constraint_lines_max = 10  # 切片里每个约束段落带几行
 kill_grace_secs = 10       # SIGTERM 到 SIGKILL 的等待
+global_max_workers = 6     # 全局同时存活 worker 上限（含 pending 占位）
+per_agent_max = 0          # 单个 agent 上限；0 = 关
+global_mem_mb = 0          # 全部 worker mem_mb 之和上限；0 = 关
+global_cpu_pct = 0         # 全部 worker cpu_pct 之和上限；0 = 关
+pending_timeout_secs = 300 # pending 占位多久没回填 pid 视为失效
+lock_timeout_ms = 5000     # L1 全局 state 锁等待
+git_lock_timeout_ms = 30000 # L2 per-repo git 锁等待
+publish_lock_timeout_ms = 0 # publish.lock 等待；0 = 拿不到立即拒
+git_lock_retries = 3       # git worktree add/prune 失败重试次数
+git_retry_backoff_ms = 200 # 重试退避基数
 
 [plan]
 # 换一种写法的 PLAN.md 只改这里，不用改代码。
@@ -52,6 +62,8 @@ branch_prefix = "yt-dev/"
 worktree_subdir = "wt"
 max_file_lines = 400       # 模块化条款里的 {max_file_lines}
 max_fn_lines = 60          # 模块化条款里的 {max_fn_lines}
+slice = "yt-dev.slice"     # systemd user slice
+slice_dir = "~/.config/systemd/user"  # slice 单元文件目录
 # rules 是拼进每个 worker prompt 的硬约束条目，按顺序自动编号，
 # 条目里的 {max_file_lines} / {mem_mb} 等占位符同样会被替换。
 # 省略 = 内置 10 条（含“不硬编码/可扩展”两条）。改条数、改措辞都只动这里。

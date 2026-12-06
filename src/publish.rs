@@ -1,7 +1,7 @@
 //! GitHub publishing with the house rules baked in: license default, derived-code
 //! license match, README requirement, secret scan gate, branch protection.
 
-use crate::util::{cap_lines, epoch, git, out_str, redact, run, which};
+use crate::util::{cap_lines, git, out_str, redact, run, which};
 use serde_json::{json, Value};
 
 /// 内置兜底：`paths.license_file` / `paths.ci_template` 不存在时用这两份。
@@ -16,6 +16,12 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
         return Err("gh not on PATH".into());
     }
     let dry = a["dry_run"].as_bool().unwrap_or(true);
+    // per-repo, non-blocking; covers the whole apply path (precheck -> push).
+    let _apply_lock = if dry {
+        None
+    } else {
+        Some(crate::lock::publish(&repo_dir)?)
+    };
     let upstream = a["upstream"].as_str().map(|s| s.trim().to_string());
 
     // slug: explicit > origin remote > gh user + directory name
@@ -118,7 +124,7 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
     }
 
     // 4. secret scan gate
-    let tmp = std::env::temp_dir().join(format!("yt-dev-pub-{}.json", epoch()));
+    let tmp = crate::util::tmp_path("pub");
     let gl_cfg = c.paths.gitleaks_config.clone();
     if let Some(bin) = which("gitleaks") {
         let mut args: Vec<String> = vec![
@@ -289,7 +295,7 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
         "allow_force_pushes": false,
         "allow_deletions": false
     });
-    let pf = std::env::temp_dir().join(format!("yt-dev-prot-{}.json", epoch()));
+    let pf = crate::util::tmp_path("prot");
     std::fs::write(&pf, payload.to_string()).map_err(|e| e.to_string())?;
     let prot = run(
         "gh",

@@ -86,25 +86,70 @@ fn actions_dir(repo: &Path) -> PathBuf {
     repo_state_dir(repo).join("actions")
 }
 
+fn sanitize(head: &str) -> String {
+    if head.is_empty() {
+        return "none".into();
+    }
+    head.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 每条结果落 `(kind, head)` 文件；不同 HEAD 的结果不再互相覆盖。
+fn action_file(repo: &Path, kind: &str, head: &str) -> PathBuf {
+    actions_dir(repo).join(format!("{kind}-{}.json", sanitize(head)))
+}
+
 /// 记一条阶段执行结果，按 HEAD 对齐（换 commit 即失效，需要重跑）。
 fn record(repo: &Path, kind: &str, head: &str, ok: bool, detail: &str) {
     let dir = actions_dir(repo);
     let _ = std::fs::create_dir_all(&dir);
     let v = json!({"kind": kind, "head": head, "ok": ok, "ts": epoch(), "detail": detail});
-    let _ = std::fs::write(
-        dir.join(format!("{kind}.json")),
-        serde_json::to_string_pretty(&v).unwrap_or_default(),
+    let _ = crate::atomic::write_str(
+        &action_file(repo, kind, head),
+        &serde_json::to_string_pretty(&v).unwrap_or_default(),
     );
 }
 
+/// 该 kind 最新的一条（任意 HEAD）。
 fn last(repo: &Path, kind: &str) -> Option<Value> {
-    let t = std::fs::read_to_string(actions_dir(repo).join(format!("{kind}.json"))).ok()?;
-    serde_json::from_str(&t).ok()
+    let dir = actions_dir(repo);
+    let prefix = format!("{kind}-");
+    let mut best: Option<(i64, Value)> = None;
+    for e in std::fs::read_dir(&dir).ok()?.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(t) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&t) else {
+            continue;
+        };
+        let ts = v["ts"].as_i64().unwrap_or(0);
+        if best.as_ref().is_none_or(|(b, _)| ts >= *b) {
+            best = Some((ts, v));
+        }
+    }
+    best.map(|(_, v)| v)
 }
 
 /// JSON 是真值且 head 与当前 HEAD 一致。
 fn fresh(repo: &Path, kind: &str, head: &str) -> Option<Value> {
-    last(repo, kind).filter(|v| v["head"] == json!(head))
+    let t = std::fs::read_to_string(action_file(repo, kind, head)).ok()?;
+    let v: Value = serde_json::from_str(&t).ok()?;
+    if v["head"] == json!(head) {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 fn first_open_step(desc: &Value) -> Option<(String, String)> {
@@ -122,9 +167,11 @@ fn first_open_step(desc: &Value) -> Option<(String, String)> {
 }
 
 fn running_workers(repo: &Path) -> Vec<(String, i64)> {
+    let now = epoch();
+    let pending = crate::config::cfg().limits.pending_timeout_secs;
     crate::util::runs_of(repo)
         .into_iter()
-        .filter(|(_, m)| crate::util::pid_alive(m["pid"].as_i64().unwrap_or(0)))
+        .filter(|(_, m)| crate::runs::is_live(m, now, pending))
         .map(|(id, m)| (id, m["pid"].as_i64().unwrap_or(0)))
         .collect()
 }
@@ -346,7 +393,7 @@ fn init(a: &Value) -> Result<String, String> {
         let body = format!(
             "# {project}\n\n状态：v0.1（新建，待规划）\n{repo_line}\n---\n\n## 目标\n\n## 非目标\n\n## 硬约束\n\n## 分阶段\n\n### P0 骨架\n- [ ] 第一件能独立验收的活\n\n## 下一步\n- 补计划\n"
         );
-        std::fs::write(dir.join("PLAN.md"), body).map_err(|e| e.to_string())?;
+        crate::atomic::write_str(&dir.join("PLAN.md"), &body).map_err(|e| e.to_string())?;
         done.push("PLAN.md 骨架".to_string());
     }
     if let Ok(p) = crate::tools::repo_path(a) {
@@ -361,7 +408,7 @@ fn init(a: &Value) -> Result<String, String> {
             toml::Value::String(p.display().to_string()),
         );
         let _ = std::fs::create_dir_all(crate::config::dir());
-        let _ = std::fs::write(&f, toml::to_string(&map).unwrap_or_default());
+        let _ = crate::atomic::write_str(&f, &toml::to_string(&map).unwrap_or_default());
         done.push(format!("projects.toml → {}", p.display()));
     }
     if done.is_empty() {
@@ -400,5 +447,16 @@ mod tests {
         assert_eq!(Stage::Plan.next(), Stage::Execute);
         assert_eq!(Stage::Publish.next(), Stage::Done);
         assert_eq!(Stage::Done.next(), Stage::Done);
+    }
+
+    #[test]
+    fn action_files_are_keyed_by_kind_and_head() {
+        let repo = std::path::Path::new("/tmp/yt-dev-action-key-test");
+        let a = action_file(repo, "gate", "aaaa");
+        let b = action_file(repo, "gate", "bbbb");
+        assert_ne!(a, b, "不同 HEAD 的结果不能互相覆盖");
+        assert_eq!(a, action_file(repo, "gate", "aaaa"));
+        assert_eq!(a.file_name().unwrap().to_string_lossy(), "gate-aaaa.json");
+        assert_ne!(a, action_file(repo, "review", "aaaa"));
     }
 }
