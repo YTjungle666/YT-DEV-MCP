@@ -243,7 +243,19 @@ fn collect_runs(rd: &Path, out: &mut Vec<(String, serde_json::Value)>) {
 }
 
 pub fn pid_alive(pid: i64) -> bool {
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+    if pid <= 0 {
+        return false;
+    }
+    // A zombie (`Z`) still owns /proc/<pid>, so existence alone is wrong:
+    // an exited-but-unreaped worker would pin a quota slot forever.
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .map(|state| state != "Z")
+            .unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 pub fn cap1(s: &str, n: usize) -> String {

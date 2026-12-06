@@ -186,6 +186,12 @@ fn launch(inp: LaunchIn<'_>) -> Result<Spawn, String> {
     }
     let child = cmd.spawn().map_err(|e| format!("spawn codex: {e}"))?;
     let pid = child.id();
+    // Reap on a detached thread: an unreaped child stays a zombie, and a
+    // zombie would count as alive for admission/dedup/prune forever.
+    std::thread::spawn(move || {
+        let mut c = child;
+        let _ = c.wait();
+    });
     let ticks = crate::runs::pid_start_ticks(i64::from(pid));
     let m = inp.meta;
     m["cwd"] = json!(cwd.display().to_string());
