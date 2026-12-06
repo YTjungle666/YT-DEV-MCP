@@ -22,7 +22,7 @@
 | `dev_plan` | 把 PLAN.md 解析成结构化状态（状态行、决策表、阶段进度、待办、下一步） |
 | `dev_plan_update` | 定点写回计划：改状态行 / 勾一个步骤 / 追加 run 记录，返回 diff，匹配不唯一即拒写 |
 | `dev_flow` | 规范流程入口：`init` / `status` / `step` / `advance`，阶段 plan→execute→review→gate→release→publish 顺序固定，可断点续跑 |
-| `dev_deliberate` | 多 agent 增量评审：`open` / `get` / `raise` / `ack` / `converge`，按 issue key 去重，轮次到顶时升级 YT |
+| `dev_deliberate` | 多 agent 增量评审：`open` / `get` / `raise` / `ack` / `converge`，按 issue key 去重，只回 cursor 之后的增量，轮次到顶时冻结并升级 YT；`open` / `converge` 只认 `[consensus] moderator`，`agent` 参数必须等于进程的 `YT_DEV_AGENT`（防冒充） |
 
 关键约束（由 `~/.config/yt-dev/config.toml` 决定，缺键取内置默认，不是写在提示词里）：
 
@@ -33,6 +33,18 @@
 - 扫描命中一律脱敏输出（前 4 字符 + 长度），密钥原文不进报告。
 - `dev_publish` 默认 dry-run，license / README / 密钥任一不过就不推送；强推与删除永久禁用（这两项不开放配置）。
 
+## 并发与多 agent
+
+同一份二进制可以给 1 到 N 个 agent 同时用：每个 agent 起自己的 stdio 进程、各自独立的请求，共享同一份 XDG 状态。并发安全靠下面四件事，不靠运气：
+
+- **归属**：每个进程读 `YT_DEV_AGENT`（`pi` / `hermes` / `codex` / …）认领自己。它决定 run 的归属、`[limits] per_agent_max` 配额、`dev_deliberate` 的 actor，以及能不能当 moderator。没设时记作 `unknown`，`dev_deliberate` 直接报错拒绝。
+- **准入**：`[limits] global_max_workers`（默认 6，含 pending 占位）是全局同时存活上限；`per_agent_max`（默认 0 = 关）、`global_mem_mb` / `global_cpu_pct`（默认 0 = 关）再按 agent 和总量卡一刀。超限立刻报错，不排队——调用方看到失败就该收手，而不是重试轰炸。
+- **占位**：`start` / `start_batch` / `dev_flow step` 先在 L1 锁内写一条 `pending` 记录再拉进程，所以两个 agent 同一时刻发起也不会互相覆盖。`pending_timeout_secs`（默认 300）内没回填 pid 即作废，`startup_grace_secs`（默认 1800）保证 launcher 还活着时不误判。
+- **活判定**：只有 `state ∈ {pending, running}` 且 pid 与 `/proc/<pid>/stat` 第 22 字段（starttime）都对得上才算活着，因此 pid 被复用后的残留记录不会被当成活 worker。dedup / prune / status / list / projects 共用这一条规则。
+
+锁只有两把，顺序固定、绝不嵌套：**L1** 全局 `state.lock`（只做 run 记录、配额、占位，微秒级持有）→ **L2** per-repo `git.lock`（只护 `git worktree add/prune`，同仓库才争，大仓 checkout 在锁外）。`du`、cargo、codex、`gh` 一律在锁外跑。`publish.lock` 是 per-repo 的非阻塞锁，第二个发布者立即失败而不是排队。
+
+协作约定：同一仓库**默认串行**（同一个主树不并行写），确需并行走 per-worker 分支 + 独立 worktree，合并按 PR 串行收口；要判断「这摊是不是已经有人在动」，看 `dev_projects` 的活跃 worker，而不是看残留的 worktree 目录。
 
 ## 配套提示词插件（可选）
 
@@ -60,10 +72,11 @@ cargo build --release
 ./target/release/yt-dev-mcp --init-config  # 生成带注释的 config.toml（已存在则不覆盖）
 ```
 
-Hermes 侧注册（stdio）：
+多 agent 共用时，把二进制放到固定位置（本机是 `~/.hermes/bin/yt-dev-mcp`，从 `target/release` 复制），每个 agent 的 MCP 配置都指向它，并各自设自己的 `YT_DEV_AGENT`：
 
 ```sh
-hermes mcp add yt-dev --command "$PWD/target/release/yt-dev-mcp"
+install -m755 target/release/yt-dev-mcp ~/.hermes/bin/yt-dev-mcp
+hermes mcp add yt-dev --command "$HOME/.hermes/bin/yt-dev-mcp"
 ```
 
 手写 `~/.hermes/config.yaml` 时注意：stdio 子进程只继承过滤后的环境，`PATH` 必须包含 `gitleaks`、`osv-scanner`、`cargo` 所在目录。
@@ -71,12 +84,15 @@ hermes mcp add yt-dev --command "$PWD/target/release/yt-dev-mcp"
 ```yaml
 mcp_servers:
   yt-dev:
-    command: /path/to/YT-DEV-MCP/target/release/yt-dev-mcp
+    command: /home/you/.hermes/bin/yt-dev-mcp
     timeout: 900
     connect_timeout: 60
     env:
       PATH: ~/.local/bin:~/.cargo/bin:/usr/local/bin:/usr/bin:/bin  # 展开后的绝对路径
+      YT_DEV_AGENT: hermes            # 每个 agent 写自己，run 归属与评审身份都靠它
 ```
+
+同一个 agent 的 MCP schema 是会话启动时快照的：换过二进制或工具数变了要开新会话，光重启 server 不会让旧会话看到新工具。
 
 ## 配置
 
@@ -89,8 +105,8 @@ mcp_servers:
 | 段 | 管什么 |
 |---|---|
 | `[paths]` | 计划根目录、产物目录、projects.toml、worker/review prompt、gitleaks 规则、license 正文、CI 模板 |
-| `[limits]` | 产物上限、并发、各项截断、超时、kill 宽限 |
-| `[consensus]` | 多方评审的轮次上限、moderator、账本子目录 |
+| `[limits]` | 产物上限、并发准入（`global_max_workers` / `per_agent_max` / 全局 mem·cpu）、各项截断、锁超时、kill 宽限 |
+| `[consensus]` | 多方评审的轮次上限、moderator（必须与 `YT_DEV_AGENT` 一致才可 `open` / `converge`）、账本子目录 |
 | `[plan]` | PLAN.md 词汇表：文件名、阶段/验证/待办/下一步/约束段落标题、状态行前缀、决策编号前缀、仓库声明关键字 |
 | `[worker]` | codex 可执行文件与参数、nice、分支前缀、worktree 目录、硬约束条目 `rules`、模板里的行数上限 |
 | `[review]` | 评审可执行文件与参数（`{out}` 占位）、prompt 模板 |
