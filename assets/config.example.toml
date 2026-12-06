@@ -43,6 +43,12 @@ publish_lock_timeout_ms = 0 # publish.lock 等待；0 = 拿不到立即拒
 git_lock_retries = 3       # git worktree add/prune 失败重试次数
 git_retry_backoff_ms = 200 # 重试退避基数
 
+[consensus]
+max_rounds = 2             # 多 agent 评审最多几轮；到点仍有 open issue 就升级 YT
+moderator = "pi"           # open / converge 只接受 YT_DEV_AGENT 等于此值
+delib_subdir = "deliberations" # 相对 state_dir；绝对路径也接受
+render_subdir = "_deliberations" # 相对 plan_root；绝对路径也接受
+
 [plan]
 # 换一种写法的 PLAN.md 只改这里，不用改代码。
 files = ["PLAN.md", "plan.md", "Plan.md"]

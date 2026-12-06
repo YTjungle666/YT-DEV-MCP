@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 
 mod atomic;
 mod config;
+mod deliberate;
 mod flow;
 mod gitops;
 mod lock;

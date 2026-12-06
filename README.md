@@ -22,6 +22,7 @@
 | `dev_plan` | 把 PLAN.md 解析成结构化状态（状态行、决策表、阶段进度、待办、下一步） |
 | `dev_plan_update` | 定点写回计划：改状态行 / 勾一个步骤 / 追加 run 记录，返回 diff，匹配不唯一即拒写 |
 | `dev_flow` | 规范流程入口：`init` / `status` / `step` / `advance`，阶段 plan→execute→review→gate→release→publish 顺序固定，可断点续跑 |
+| `dev_deliberate` | 多 agent 增量评审：`open` / `get` / `raise` / `ack` / `converge`，按 issue key 去重，轮次到顶时升级 YT |
 
 关键约束（由 `~/.config/yt-dev/config.toml` 决定，缺键取内置默认，不是写在提示词里）：
 
@@ -89,6 +90,7 @@ mcp_servers:
 |---|---|
 | `[paths]` | 计划根目录、产物目录、projects.toml、worker/review prompt、gitleaks 规则、license 正文、CI 模板 |
 | `[limits]` | 产物上限、并发、各项截断、超时、kill 宽限 |
+| `[consensus]` | 多方评审的轮次上限、moderator、账本子目录 |
 | `[plan]` | PLAN.md 词汇表：文件名、阶段/验证/待办/下一步/约束段落标题、状态行前缀、决策编号前缀、仓库声明关键字 |
 | `[worker]` | codex 可执行文件与参数、nice、分支前缀、worktree 目录、硬约束条目 `rules`、模板里的行数上限 |
 | `[review]` | 评审可执行文件与参数（`{out}` 占位）、prompt 模板 |
@@ -120,6 +122,8 @@ demo = [{ name = "lint", cmd = ["make", "lint"] }]
   meta.json                              # 原始仓库路径、首见/最后活动
   runs/<id>.{json,log}                   # worker run 元数据与 codex 原始输出
   actions/<kind>.json                    # dev_flow 的 review/gate/release/publish 记录（按 HEAD 对齐）
+~/.cache/yt-dev/deliberations/<slug>/state.json # dev_deliberate 单一真源（默认 state_dir）
+~/Plan/_deliberations/<slug>.md         # dev_deliberate 原子重写的只读人读渲染
 ~/.config/yt-dev/                        # 用户级配置（仓库级 .yt-dev.toml 覆盖它）
   config.toml        # 主配置
   projects.toml      # project → repo 路径显式映射（覆盖 PLAN.md 声明与同名目录启发式）

@@ -47,29 +47,34 @@ fn acquire(path: &Path, timeout: Duration) -> Result<FileLock, String> {
     }
 }
 
+/// Per-directory state lock used by features with their own isolated store.
+pub(crate) fn dir_flock(path: &Path, timeout_ms: u64) -> Result<FileLock, String> {
+    acquire(path, Duration::from_millis(timeout_ms))
+}
+
 /// L1: global state lock. Only run id / run meta / quota / placeholder work.
 pub fn l1() -> Result<FileLock, String> {
     let c = crate::config::cfg();
-    acquire(
+    dir_flock(
         &crate::util::state_root().join("state.lock"),
-        Duration::from_millis(c.limits.lock_timeout_ms),
+        c.limits.lock_timeout_ms,
     )
 }
 
 /// L2: per-repo git lock. Only `git worktree add/prune` runs under it.
 pub fn l2(repo: &Path) -> Result<FileLock, String> {
     let c = crate::config::cfg();
-    acquire(
+    dir_flock(
         &crate::util::repo_state_dir(repo).join("git.lock"),
-        Duration::from_millis(c.limits.git_lock_timeout_ms),
+        c.limits.git_lock_timeout_ms,
     )
 }
 
 /// per-repo publish lock; non-blocking so a second publisher fails fast.
 pub fn publish(repo: &Path) -> Result<FileLock, String> {
     let c = crate::config::cfg();
-    acquire(
+    dir_flock(
         &crate::util::repo_state_dir(repo).join("publish.lock"),
-        Duration::from_millis(c.limits.publish_lock_timeout_ms),
+        c.limits.publish_lock_timeout_ms,
     )
 }

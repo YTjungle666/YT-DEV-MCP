@@ -1,4 +1,4 @@
-//! The seven tools. Each returns plain text (or compact JSON) meant to be read
+//! MCP tools. Each returns plain text (or compact JSON) meant to be read
 //! by a model: counts + top items, never unbounded dumps.
 
 use crate::config::cfg;
@@ -15,6 +15,7 @@ pub fn schemas() -> Value {
     let parallel = c.limits.max_parallel;
     let store = c.limits.max_store_mb;
     let gate_timeout = c.limits.gate_timeout_secs;
+    let max_rounds = c.consensus.max_rounds.max(1);
     let license = c.publish.license.clone();
     json!([
         {
@@ -110,6 +111,36 @@ pub fn schemas() -> Value {
             }}
         },
         {
+            "name": "dev_deliberate",
+            "description": "多 agent 增量评审账本：open/get/raise/ack/converge。按 issue key 去重，get 只回 agent cursor 后的增量，达到 max_rounds 仍 open 时冻结并升级 YT。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["open", "get", "raise", "ack", "converge"]},
+                    "topic": {"type": "string", "description": "open 的评审主题"},
+                    "participants": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "open 的参与 agent"},
+                    "max_rounds": {"type": "integer", "minimum": 1, "default": max_rounds, "description": "open 时覆盖配置里的轮次上限"},
+                    "slug": {"type": "string", "description": "open 返回的账本 slug"},
+                    "agent": {"type": "string", "description": "get/raise/ack 的发起 agent，必须等于进程的 YT_DEV_AGENT"},
+                    "key": {"type": "string", "description": "raise 的稳定 key，格式 <kind>:<anchor>"},
+                    "text": {"type": "string", "description": "raise 的问题或依据"},
+                    "resolve": {"type": "string", "enum": ["accept", "reject", "escalate"], "description": "raise 时新增已决 issue，或改已有 key 的状态"},
+                    "version": {"type": "integer", "minimum": 1, "description": "ack 针对的当前 state version"},
+                    "verdict": {"type": "string", "enum": ["accept", "object"]},
+                    "issue_ids": {"type": "array", "items": {"type": "string"}, "description": "object 时必须带至少一个 issue id"}
+                },
+                "required": ["action"],
+                "allOf": [
+                    {"if": {"properties": {"action": {"const": "open"}}}, "then": {"required": ["topic", "participants"]}},
+                    {"if": {"properties": {"action": {"const": "get"}}}, "then": {"required": ["slug", "agent"]}},
+                    {"if": {"properties": {"action": {"const": "raise"}}}, "then": {"required": ["slug", "agent", "key", "text"]}},
+                    {"if": {"properties": {"action": {"const": "ack"}}}, "then": {"required": ["slug", "agent", "version", "verdict"]}},
+                    {"if": {"properties": {"action": {"const": "ack"}, "verdict": {"const": "object"}}, "required": ["action", "verdict"]}, "then": {"required": ["issue_ids"]}},
+                    {"if": {"properties": {"action": {"const": "converge"}}}, "then": {"required": ["slug"]}}
+                ]
+            }
+        },
+        {
             "name": "dev_flow",
             "description": "PLAN 项目的规范流程（新项目走这条）：init / status / step / advance。阶段 plan→execute→review→gate→release→publish 顺序固定，状态读 PLAN.md 勾选、执行记录放 XDG，可断点续跑。只想用某一件时直接调 dev_gate / dev_review / dev_release / dev_publish / dev_worker 并给 path。",
             "inputSchema": {"type": "object", "properties": {
@@ -139,6 +170,7 @@ pub fn call(params: &Value) -> Result<Value, (i32, String)> {
         "dev_gate" => gate(&a),
         "dev_release" => release(&a),
         "dev_publish" => crate::publish::run_publish(&a),
+        "dev_deliberate" => crate::deliberate::run_action(&a),
         "dev_flow" => crate::flow::run_action(&a),
         other => Err(format!("unknown tool {other}")),
     };
@@ -757,6 +789,30 @@ mod tests {
         );
         assert!(full.iter().any(|(n, _)| n == "build-release"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deliberate_schema_declares_actions_and_conditional_requirements() {
+        let schemas = schemas();
+        let tools = schemas.as_array().unwrap();
+        assert_eq!(tools.len(), 10, "原有 9 个工具 + dev_deliberate");
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "dev_deliberate")
+            .expect("缺少 dev_deliberate");
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert!(schema["allOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule["then"]["required"] == json!(["issue_ids"])));
     }
 
     #[test]

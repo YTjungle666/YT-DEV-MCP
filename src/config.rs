@@ -40,6 +40,7 @@ fn expand(p: &Path) -> PathBuf {
 pub struct Config {
     pub paths: Paths,
     pub limits: Limits,
+    pub consensus: Consensus,
     pub plan: PlanCfg,
     pub gate: Gate,
     pub worker: Worker,
@@ -164,6 +165,28 @@ impl Default for Limits {
             publish_lock_timeout_ms: 0,
             git_lock_retries: 3,
             git_retry_backoff_ms: 200,
+        }
+    }
+}
+
+/// 多方评审的默认轮次与主持者。`delib_subdir` 相对 `paths.state_dir`；
+/// 绝对路径可把账本放到别处。
+#[derive(Deserialize, Clone)]
+#[serde(default)]
+pub struct Consensus {
+    pub max_rounds: u32,
+    pub moderator: String,
+    pub delib_subdir: PathBuf,
+    pub render_subdir: PathBuf,
+}
+
+impl Default for Consensus {
+    fn default() -> Self {
+        Self {
+            max_rounds: 2,
+            moderator: "pi".into(),
+            delib_subdir: "deliberations".into(),
+            render_subdir: "_deliberations".into(),
         }
     }
 }
@@ -559,11 +582,22 @@ mod tests {
             r#"
 [limits]
 max_store_mb = 8
+
+[consensus]
+max_rounds = 3
+moderator = "chair"
+delib_subdir = "reviews"
+render_subdir = "rendered"
+future_key = "ignored"
 "#,
         )
         .unwrap();
         assert_eq!(c.limits.max_store_mb, 8);
         assert_eq!(c.limits.mem_mb, Limits::default().mem_mb);
+        assert_eq!(c.consensus.max_rounds, 3);
+        assert_eq!(c.consensus.moderator, "chair");
+        assert_eq!(c.consensus.delib_subdir, PathBuf::from("reviews"));
+        assert_eq!(c.consensus.render_subdir, PathBuf::from("rendered"));
         assert_eq!(c.publish.branch, "main");
         assert!(!c.gate.profiles.is_empty());
     }
@@ -594,11 +628,34 @@ demo = [{ name = "lint", cmd = ["make", "lint"] }]
     }
 
     #[test]
+    fn consensus_missing_fields_use_defaults_and_unknown_keys_are_ignored() {
+        let c: Config = toml::from_str(
+            r#"
+[consensus]
+moderator = "chair"
+future_key = "ignored"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.consensus.max_rounds, 2);
+        assert_eq!(c.consensus.moderator, "chair");
+        assert_eq!(c.consensus.delib_subdir, Consensus::default().delib_subdir);
+        assert_eq!(
+            c.consensus.render_subdir,
+            Consensus::default().render_subdir
+        );
+    }
+
+    #[test]
     fn example_config_parses_and_stays_in_sync() {
         let c: Config = toml::from_str(EXAMPLE).expect("assets/config.example.toml 必须能解析");
         let d = Config::default();
         assert_eq!(c.limits.max_store_mb, d.limits.max_store_mb);
         assert_eq!(c.gate.profiles.len(), d.gate.profiles.len());
+        assert_eq!(c.consensus.max_rounds, d.consensus.max_rounds);
+        assert_eq!(c.consensus.moderator, d.consensus.moderator);
+        assert_eq!(c.consensus.delib_subdir, d.consensus.delib_subdir);
+        assert_eq!(c.consensus.render_subdir, d.consensus.render_subdir);
         assert_eq!(c.publish.license, d.publish.license);
     }
 }
