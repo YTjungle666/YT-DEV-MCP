@@ -75,6 +75,12 @@ fn append_issues(
             issue.owner,
             crate::util::cap1(&one_line(&issue.text), text_chars)
         ));
+        if !issue.answer.is_empty() {
+            out.push_str(&format!(
+                "      answer: {}\n",
+                crate::util::cap1(&one_line(&issue.answer), text_chars)
+            ));
+        }
     }
     if issues.len() > max_items {
         out.push_str(&format!("  … 另有 {} 条未展开\n", issues.len() - max_items));

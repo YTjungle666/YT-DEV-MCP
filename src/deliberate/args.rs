@@ -126,7 +126,10 @@ pub(super) fn ensure_review_phase(state: &State) -> Result<(), String> {
 }
 
 pub(super) fn ensure_round_open(state: &State) -> Result<(), String> {
-    if state.round >= state.max_rounds {
+    // Only block once the final round has been fully reviewed and still has
+    // open issues. Resolving those issues is part of the final round, and a
+    // max_rounds=1 ledger must still accept its first issue.
+    if state.round >= state.max_rounds && state.all_acked_current() && state.has_open() {
         Err(format!(
             "已到 max_rounds={}，不能再新增或改状态；先 converge 升级 YT",
             state.max_rounds

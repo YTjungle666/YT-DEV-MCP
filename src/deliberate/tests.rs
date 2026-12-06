@@ -162,7 +162,7 @@ fn accept_requires_no_open_issue_under_agent() {
 }
 
 #[test]
-fn converge_requires_all_acks_or_escalates_at_round_limit() {
+fn resolution_after_first_round_clears_issue_and_converges() {
     let (store, root) = test_store("converge");
     let slug = open(&store, Some(2));
     dispatch(
@@ -208,23 +208,106 @@ fn converge_requires_all_acks_or_escalates_at_round_limit() {
         )
         .unwrap();
     }
-    assert_eq!(read_state(&store, &slug).round, 2);
-    let blocked = dispatch(
+    // Acking the previous version does not consume a round by itself.
+    assert_eq!(read_state(&store, &slug).round, 1);
+    let resolved = dispatch(
         &store,
         &json!({
             "action": "raise",
             "slug": slug,
             "agent": "codex",
             "key": "design:lock-model",
-            "text": "试图第三轮",
+            "text": "答复：采用 B",
             "resolve": "accept"
         }),
         "codex",
     )
-    .unwrap_err();
-    assert!(blocked.contains("max_rounds=2"));
+    .unwrap();
+    assert!(resolved.contains("status: accepted"), "{resolved}");
+    let state = read_state(&store, &slug);
+    assert_eq!(state.round, 2);
+    assert_eq!(state.issues[0].status, "accepted");
+    assert_eq!(state.issues[0].answer, "答复：采用 B");
+
+    for agent in ["codex", "hermes", "pi"] {
+        dispatch(
+            &store,
+            &json!({
+                "action": "ack",
+                "slug": slug,
+                "agent": agent,
+                "version": 3,
+                "verdict": "accept"
+            }),
+            agent,
+        )
+        .unwrap();
+    }
     let out = dispatch(&store, &json!({"action": "converge", "slug": slug}), "pi").unwrap();
-    assert!(out.contains("升级 YT"));
+    assert!(out.contains("已收敛并冻结"), "{out}");
+    let state = read_state(&store, &slug);
+    assert_eq!(state.phase, "frozen");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn round_limit_escalates_when_open_remains_after_final_round() {
+    let (store, root) = test_store("escalate");
+    let slug = open(&store, Some(1));
+    dispatch(
+        &store,
+        &json!({
+            "action": "raise",
+            "slug": slug,
+            "agent": "codex",
+            "key": "design:lock-model",
+            "text": "A/B 两解"
+        }),
+        "codex",
+    )
+    .unwrap();
+    dispatch(
+        &store,
+        &json!({
+            "action": "ack",
+            "slug": slug,
+            "agent": "codex",
+            "version": 2,
+            "verdict": "object",
+            "issue_ids": ["I1"]
+        }),
+        "codex",
+    )
+    .unwrap();
+    for agent in ["hermes", "pi"] {
+        dispatch(
+            &store,
+            &json!({
+                "action": "ack",
+                "slug": slug,
+                "agent": agent,
+                "version": 2,
+                "verdict": "accept"
+            }),
+            agent,
+        )
+        .unwrap();
+    }
+    let blocked = dispatch(
+        &store,
+        &json!({
+            "action": "raise",
+            "slug": slug,
+            "agent": "codex",
+            "key": "design:next",
+            "text": "第三轮新增"
+        }),
+        "codex",
+    )
+    .unwrap_err();
+    assert!(blocked.contains("max_rounds=1"), "{blocked}");
+    let out = dispatch(&store, &json!({"action": "converge", "slug": slug}), "pi").unwrap();
+    assert!(out.contains("升级 YT"), "{out}");
     let state = read_state(&store, &slug);
     assert_eq!(state.phase, "frozen");
     assert_eq!(state.issues[0].status, "escalated");

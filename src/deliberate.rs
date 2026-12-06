@@ -165,6 +165,7 @@ fn apply_raise(
         .ok_or("state version 已到上限")?;
     let issue = &mut state.issues[index];
     issue.status = status.unwrap_or_default().into();
+    issue.answer = text.into();
     issue.updated_version = state.version;
     Ok(RaiseResult {
         id: issue.id.clone(),
@@ -193,6 +194,7 @@ fn add_issue(
         key: key.into(),
         owner: agent.into(),
         text: text.into(),
+        answer: String::new(),
         status: status.unwrap_or("open").into(),
         created_version: state.version,
         updated_version: state.version,
@@ -276,7 +278,6 @@ fn apply_ack(
             ts: crate::util::epoch().max(0) as u64,
         },
     );
-    state.enter_next_round_if_due();
     Ok(format!(
         "ack: {agent} v{version} {verdict}\nversion: {} · round: {}/{}\n已 ack: {}/{}",
         state.version,

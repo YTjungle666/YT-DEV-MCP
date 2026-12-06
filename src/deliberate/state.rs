@@ -24,6 +24,8 @@ pub(super) struct Issue {
     pub key: String,
     pub owner: String,
     pub text: String,
+    #[serde(default)]
+    pub answer: String,
     pub status: String,
     pub created_version: u64,
     pub updated_version: u64,

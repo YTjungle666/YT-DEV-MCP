@@ -28,6 +28,9 @@ pub(super) fn markdown(state: &State) -> String {
             issue.updated_version,
             one_line(&issue.text)
         );
+        if !issue.answer.is_empty() {
+            let _ = writeln!(out, "  - answer: {}", one_line(&issue.answer));
+        }
     }
 
     let _ = writeln!(out, "\n## Acks\n");
