@@ -10,7 +10,7 @@
 |---|---|
 | `dev_gate` | 按仓库形态跑 fmt / clippy / test / build / make verify（仓库可用 `.yt-dev.toml` 自带步骤） |
 | `dev_review` | 独立评审（强模型线），只看 diff，输出 verdict + findings |
-| `dev_release` | 发布预检：版本一致性、变更摘要、gitleaks 隐私扫描、osv-scanner 依赖漏洞、tag 命令预览 |
+| `dev_release` | 发布预检：目标分支、版本一致性、变更摘要、gitleaks 隐私扫描、osv-scanner 依赖漏洞、tag 命令预览 |
 | `dev_publish` | 上传 GitHub：README/LICENSE 校验、密钥扫描门槛、`gh repo create`、main 分支保护 |
 | `dev_worker` | codex worker 生命周期：`start` / `start_batch` / `status` / `list` / `kill` |
 
@@ -32,6 +32,8 @@
 - `kill` 只在显式调用时执行：先 SIGTERM 进程组，等 `[limits] kill_grace_secs`（默认 10s）再 SIGKILL。
 - 扫描命中一律脱敏输出（前 4 字符 + 长度），密钥原文不进报告。
 - `dev_publish` 默认 dry-run，license / README / 密钥任一不过就不推送；强推与删除永久禁用（这两项不开放配置）。
+- `dev_release` 与 `dev_publish` 都要求当前分支等于 `[publish] branch`；分支不符直接拒绝，绝不自动重命名分支。
+- `v*` tag 由 `.github/workflows/release.yml` 在干净 checkout 中构建、打包、生成 SHA256 与 release notes；上传 job 必须经过 GitHub `release` environment 人工批准。
 
 ## 并发与多 agent
 

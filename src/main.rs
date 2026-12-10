@@ -13,6 +13,7 @@ mod lock;
 mod plan;
 mod pruner;
 mod publish;
+mod release_guard;
 mod runs;
 mod tools;
 mod util;

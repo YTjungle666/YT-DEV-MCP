@@ -12,6 +12,8 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
     let repo_dir = crate::tools::repo_path(a)?;
     let c = crate::config::cfg_for(&repo_dir);
     let project = crate::tools::label_of(a, &repo_dir);
+    let target = c.publish.branch.as_str();
+    crate::release_guard::require_target_branch(&repo_dir, target)?;
     if which("gh").is_none() {
         return Err("gh not on PATH".into());
     }
@@ -184,7 +186,6 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
     }
 
     // 6. branch + remote + push
-    let target = c.publish.branch.as_str();
     let remote_url = c.publish.remote_template.replace("{slug}", &slug);
     let vis = a["visibility"]
         .as_str()
@@ -192,10 +193,6 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
         .to_string();
     if vis != "public" && vis != "private" {
         return Err(format!("visibility 只能是 public 或 private，收到 {vis:?}"));
-    }
-    let branch = git(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    if branch != target {
-        actions.push(format!("git branch -M {target}（当前 {branch}）"));
     }
     let has_origin = !git(&repo_dir, &["remote"])
         .lines()
@@ -251,9 +248,6 @@ pub fn run_publish(a: &Value) -> Result<String, String> {
     }
 
     // --- execute
-    if branch != target {
-        git(&repo_dir, &["branch", "-M", target]);
-    }
     if !exists {
         let o = run(
             "gh",

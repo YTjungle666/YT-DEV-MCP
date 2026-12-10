@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify tag matches Cargo version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          test "$TAG" = "v$version"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Package release assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/yt-dev-mcp "dist/yt-dev-mcp-$TAG-x86_64-unknown-linux-gnu"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C dist -czf "dist/yt-dev-mcp-$TAG-x86_64-unknown-linux-gnu.tar.gz" \
+            "yt-dev-mcp-$TAG-x86_64-unknown-linux-gnu"
+          (
+            cd dist
+            sha256sum "yt-dev-mcp-$TAG-x86_64-unknown-linux-gnu" \
+              "yt-dev-mcp-$TAG-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS
+          )
+          previous="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
+          {
+            printf '## Changes\n\n'
+            if [ -n "$previous" ]; then
+              git log --no-merges --pretty=format:'- %s (%h)' "$previous..$TAG"
+            else
+              git log --no-merges --pretty=format:'- %s (%h)' "$TAG"
+            fi
+            printf '\n'
+          } > dist/release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --notes-file dist/release-notes.md
