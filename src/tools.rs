@@ -87,7 +87,7 @@ pub fn schemas() -> Value {
         },
         {
             "name": "dev_release",
-            "description": "发布预检：版本一致性、变更摘要、隐私扫描(gitleaks)、依赖漏洞(osv-scanner/cargo audit)、tag 命令预览。默认 dry-run，从不执行发布。给 project 或 path 任一即可，不需要 PLAN.md。",
+            "description": "发布预检：当前分支必须是配置的发布分支，并检查版本一致性、变更摘要、隐私扫描(gitleaks)、依赖漏洞(osv-scanner/cargo audit)，给出 tag 命令预览。默认 dry-run，从不执行发布。给 path 即可，不需要 PLAN.md。",
             "inputSchema": {"type": "object", "properties": {
                 "project": {"type": "string"},
                 "path": {"type": "string", "description": "仓库目录绝对路径；给了就不查 ~/Plan"},
@@ -98,7 +98,7 @@ pub fn schemas() -> Value {
         },
         {
             "name": "dev_publish",
-            "description": "上传 GitHub 并加保护规则。先校验：未提交改动、README 长度、LICENSE（默认 config.toml 的 [publish] license；派生自上游必须与上游同 license）、gitleaks 密钥扫描；通过后才 gh repo create/push，并给主干加保护（禁强推/禁删除、要求 ci 通过）。默认 dry-run。给 project 或 path 任一即可，不需要 PLAN.md。",
+            "description": "上传 GitHub 并加保护规则。当前分支必须等于配置的发布分支；再校验未提交改动、README 长度、LICENSE（默认 config.toml 的 [publish] license；派生自上游必须与上游同 license）与 gitleaks。通过后才 gh repo create/push，并给主干加保护（禁强推/禁删除、要求 ci 通过）。默认 dry-run。给 path 即可，不需要 PLAN.md。",
             "inputSchema": {"type": "object", "properties": {
                 "project": {"type": "string"},
                 "path": {"type": "string", "description": "仓库目录绝对路径；给了就不查 ~/Plan"},
@@ -553,6 +553,7 @@ pub(crate) fn release(a: &Value) -> Result<String, String> {
     let repo = repo_path(a)?;
     let c = crate::config::cfg_for(&repo);
     let project = label_of(a, &repo);
+    crate::release_guard::require_target_branch(&repo, &c.publish.branch)?;
     let mut blockers: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
